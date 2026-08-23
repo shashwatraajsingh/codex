@@ -1,4 +1,10 @@
 //! `thread/delete` request handling.
+//!
+//! A `thread/delete` request for a thread that does not exist in either the thread store or the
+//! app-server state DB is treated as an **idempotent success**. The app-server still emits a
+//! `thread/deleted` notification for the requested ID so the client can evict any stale sidebar
+//! entry — for example a ChatGPT cloud conversation that was deleted on another device and whose
+//! local cache entry could never be cleared because every subsequent delete attempt returned 404.
 
 use super::thread_processor::unsupported_thread_store_operation;
 use super::*;
@@ -38,8 +44,19 @@ impl ThreadRequestProcessor {
 
         let thread_ids = self.state_db_spawn_subtree_thread_ids(thread_id).await?;
 
-        self.validate_root_thread_delete(thread_id, thread_ids.len() > 1)
+        let validation = self
+            .validate_root_thread_delete(thread_id, thread_ids.len() > 1)
             .await?;
+
+        if matches!(validation, ThreadDeleteValidation::AlreadyDeleted) {
+            // The thread was not found in either the thread store or the app-server state DB.
+            // Treat this as an idempotent success: the thread has already been deleted (e.g. a
+            // stale ChatGPT cloud conversation that was removed on another device). Emit the
+            // thread/deleted notification so the client evicts the stale sidebar entry.
+            deleted_thread_ids.push(thread_id.to_string());
+            return Ok(ThreadDeleteResponse {});
+        }
+
         for thread_id_to_delete in thread_ids.iter().copied() {
             self.prepare_thread_for_delete(thread_id_to_delete).await;
         }
@@ -87,10 +104,10 @@ impl ThreadRequestProcessor {
         &self,
         thread_id: ThreadId,
         has_descendants: bool,
-    ) -> Result<(), JSONRPCErrorError> {
+    ) -> Result<ThreadDeleteValidation, JSONRPCErrorError> {
         if let Ok(thread) = self.thread_manager.get_thread(thread_id).await {
             if !thread.config_snapshot().await.ephemeral {
-                return Ok(());
+                return Ok(ThreadDeleteValidation::Valid);
             }
             return Err(invalid_request(format!(
                 "thread is not persisted and cannot be deleted: {thread_id}"
@@ -105,15 +122,16 @@ impl ThreadRequestProcessor {
             })
             .await
         {
-            Ok(_) => Ok(()),
+            Ok(_) => Ok(ThreadDeleteValidation::Valid),
             Err(ThreadStoreError::ThreadNotFound { .. }) => {
                 if has_descendants {
-                    return Ok(());
+                    return Ok(ThreadDeleteValidation::Valid);
                 }
                 let Some(state_db) = self.state_db.as_ref() else {
-                    return Err(thread_store_delete_error(
-                        ThreadStoreError::ThreadNotFound { thread_id },
-                    ));
+                    // No state DB available and thread not found in the store. The thread does not
+                    // exist locally — treat as already deleted so the client can clear any stale
+                    // sidebar entry (e.g. a ChatGPT cloud conversation deleted on another device).
+                    return Ok(ThreadDeleteValidation::AlreadyDeleted);
                 };
                 if state_db
                     .get_thread(thread_id)
@@ -125,11 +143,12 @@ impl ThreadRequestProcessor {
                     })?
                     .is_some()
                 {
-                    Ok(())
+                    Ok(ThreadDeleteValidation::Valid)
                 } else {
-                    Err(thread_store_delete_error(
-                        ThreadStoreError::ThreadNotFound { thread_id },
-                    ))
+                    // Thread not found in either the thread store or the app-server state DB.
+                    // Treat as already deleted — this covers stale sidebar entries for ChatGPT
+                    // cloud conversations that were removed on another device.
+                    Ok(ThreadDeleteValidation::AlreadyDeleted)
                 }
             }
             Err(err) => Err(thread_store_delete_error(err)),
@@ -142,6 +161,15 @@ impl ThreadRequestProcessor {
             log_db.flush().await;
         }
     }
+}
+
+/// Outcome of [`ThreadRequestProcessor::validate_root_thread_delete`].
+enum ThreadDeleteValidation {
+    /// The thread was found in the thread store or app-server state DB; proceed with deletion.
+    Valid,
+    /// The thread was not found anywhere locally. The delete is treated as an idempotent success
+    /// so the client can evict any stale sidebar entry.
+    AlreadyDeleted,
 }
 
 fn thread_store_delete_error(err: ThreadStoreError) -> JSONRPCErrorError {
@@ -158,3 +186,5 @@ fn thread_store_delete_error(err: ThreadStoreError) -> JSONRPCErrorError {
         err => internal_error(format!("failed to delete thread: {err}")),
     }
 }
+
+
